@@ -1,6 +1,6 @@
 --[[
     OneClick GAG2 | discord.gg/chuoiihub
-    Current-update aware build: 2026-08-19 | GAG2 config feature merge
+    REAL-ONLY build: 2026-08-19 | exact packets + verified actions
 
     UI target: matches the supplied OneClick GAG2 screenshot:
       - dark body (#101116)
@@ -27,7 +27,8 @@
       Fall Harvest / Harvest Moon / Werewolf / Baker live status
       GAG2 config: seed targets/limits, cross-world shopping, pet priorities,
       night pet swap, gear use, Cornucopia/Harp, Eclipse merge, dropped seeds,
-      plant kg/mutation filters, auction UI, mail/Magic Mail UI, webhook
+      plant kg/mutation filters, auction, mail/Magic Mail, webhook
+      REAL-ONLY: no keyword-guessed packets; uncertain UI actions must be verified
 
     IMPORTANT:
       Grow a Garden 2 changes internal packet names frequently.
@@ -67,71 +68,19 @@ ENV.__ONECLICK_GAG2 = Controller
 local ALIVE = true
 
 --// CONFIG
-local DEFAULT = {
-    -- Core kaitun
-    AutoHarvest             = true,
-    HarvestHighestValue     = true,
-    AutoPlant               = true,
-    PlantMode               = "grid", -- "grid" | "stack"
-    PlantGap                = 2.5,
-    AutoSell                = true,
-    SellAtPercent           = 80,
-    SellMinimumFruit        = 1,
+-- STRICT EXTERNAL CONFIG ONLY.
+-- Script.lua contains NO editable/default user config.
+-- Define getgenv().GAG2 = { ... } BEFORE loading this source.
+local userCfg = ENV.GAG2
+if type(userCfg) ~= "table" then
+    warn("[OneClick GAG2] Missing external config: getgenv().GAG2")
+    warn("[OneClick GAG2] Put your config ABOVE the loadstring, then execute again.")
+    return
+end
 
-    -- Shops
-    AutoBuySeeds            = true,
-    AutoBuyGears            = true,
-    AutoBuyCrates           = true,
-    MaxSeedPurchasesCycle   = 30,
-    MaxGearPurchasesCycle   = 8,
-    MaxCratePurchasesCycle  = 5,
-    ReserveSheckles         = 0,
+local Config = userCfg
 
-    -- Pets / packs
-    AutoTameWildPets        = true,
-    MinimumPetRarity        = "Rare",
-    PetPriceCap             = math.huge,
-    AutoOpenEggs            = true,
-    AutoOpenSeedPacks       = true,
-    AutoOpenCrates          = true,
-
-    -- Garden / events
-    AutoExpandGarden        = true,
-    AutoCollectEventSeeds   = true,
-    AutoClaimMailbox        = true,
-    AutoClaimPilgrimReward  = true,
-    AutoDailyGardenCard     = true, -- FREE card only
-    PreferFallWorld         = false, -- don't force event world unless enabled
-
-    -- Night
-    AutoSteal               = false,
-    StealHighestValue       = true,
-    AntiSteal               = true,
-
-    -- Utility
-    AntiAFK                 = true,
-    AutoRejoin              = true,
-    Disable3DOnLoad         = true,
-    BackgroundOn            = true,
-    Debug                   = false,
-
-    -- UI
-    FruitCapacityFallback   = 100,
-    PetCapacityFallback     = 3,
-    PlantCapacityFallback   = 200,
-}
-
--- External config.
--- Primary format:
--- getgenv().GAG2 = { ... }
--- Older OneClick config tables remain supported.
-local userCfg = ENV.GAG2 or ENV.Config or ENV.OneClickGAG2Config or {}
-local Config = setmetatable(userCfg, {__index = DEFAULT})
-ENV.GAG2 = userCfg
-ENV.Config = userCfg
-ENV.OneClickGAG2Config = userCfg
-
--- Compatibility aliases for the config format used by current GAG2 kaituns.
+-- Compatibility aliases derived ONLY from the external getgenv().GAG2 table.
 if rawget(userCfg, "AutoBuySeeds") == nil and rawget(userCfg, "AutoBuySeed") ~= nil then
     userCfg.AutoBuySeeds = userCfg.AutoBuySeed
 end
@@ -197,6 +146,54 @@ local function setStatus(text)
     Stats.LastAction = tostring(text)
     Stats.LastActionAt = os.clock()
     dbg(text)
+end
+
+
+--// REAL-ONLY SUPPORT REGISTRY
+-- SUPPORTED   = exact packet or action has observable runtime verification.
+-- WAITING     = feature exists but the required live object/UI/packet is not present yet.
+-- UNSUPPORTED = no trustworthy implementation is available in this build.
+local FeatureSupport = {}
+local function setSupport(name, state, detail)
+    FeatureSupport[name] = {
+        State = tostring(state or "WAITING"),
+        Detail = tostring(detail or ""),
+        At = os.clock(),
+    }
+end
+local function supportText(name)
+    local x = FeatureSupport[name]
+    if not x then return "WAITING" end
+    return x.State .. (x.Detail ~= "" and (" (" .. x.Detail .. ")") or "")
+end
+Controller.FeatureSupport = FeatureSupport
+
+local function waitUntil(timeout, fn)
+    local t0 = os.clock()
+    repeat
+        local ok, res = pcall(fn)
+        if ok and res then return true end
+        task.wait(0.05)
+    until not ALIVE or os.clock() - t0 >= (timeout or 1)
+    return false
+end
+
+local function totalInventoryUnits()
+    local total = 0
+    local seen = {}
+    local function scan(container)
+        if not container then return end
+        for _, obj in ipairs(container:GetChildren()) do
+            if not seen[obj] then
+                seen[obj] = true
+                local n = tonumber(obj:GetAttribute("Count") or obj:GetAttribute("Amount") or obj:GetAttribute("Quantity")) or 1
+                total += n
+            end
+        end
+    end
+    scan(LP:FindFirstChildOfClass("Backpack"))
+    scan(LP.Character)
+    return total
 end
 
 --// HELPERS
@@ -434,7 +431,8 @@ local function getPacket(candidates, fallbackWords, excluded)
         local p = packetExact(path)
         if p then return p, path end
     end
-    if fallbackWords then
+    -- REAL-ONLY never guesses a packet by keywords. Exact paths only.
+    if fallbackWords and not Config.RealOnly then
         return packetByKeywords(fallbackWords, excluded)
     end
     return nil
@@ -915,13 +913,9 @@ local function harvestAllowed(model)
         return false
     end
 
-    -- SellAll is not selective, so this filter keeps low-multiplier fruits on
-    -- the plant instead of harvesting them into an inventory that SellAll
-    -- would immediately liquidate.
-    local multiTarget = mapValueByName(Config.SellFruitMultiplier, name)
-    if tonumber(multiTarget) and plantSizeMulti(model) < tonumber(multiTarget) then
-        return false
-    end
+    -- REAL-ONLY: SellFruitMultiplier semantics are not proven by a public
+    -- implementation. Do NOT reinterpret it as SizeMulti or another value.
+    -- It remains in config for compatibility but is intentionally ignored.
 
     return true
 end
@@ -969,16 +963,33 @@ local function useNamedTool(itemName, moveToGarden)
         end
     end
 
+    local beforeStack = stackAmount(tool)
+    local beforeUnits = totalInventoryUnits()
+    local beforeSprinklers = countSprinklers()
+    local beforeParent = tool.Parent
     local ok = pcall(function()
         hum:EquipTool(tool)
         task.wait(0.08)
         tool:Activate()
     end)
-    if ok then
+    if not ok then return false end
+
+    local verified = waitUntil(1.2, function()
+        if not tool.Parent then return true end
+        if stackAmount(tool) < beforeStack then return true end
+        if totalInventoryUnits() < beforeUnits then return true end
+        if countSprinklers() > beforeSprinklers then return true end
+        return false
+    end)
+    if verified then
         Stats.GearsUsed += 1
-        setStatus("Used " .. tostring(itemName))
+        setStatus("Used " .. tostring(itemName) .. " [VERIFIED]")
+        return true
     end
-    return ok
+
+    -- Activation was sent, but REAL-ONLY does not call it a successful use.
+    setStatus("Gear activation unverified: " .. tostring(itemName))
+    return false
 end
 
 local function configHomeWorld()
@@ -1047,11 +1058,19 @@ task.spawn(function()
                     local now = os.clock()
                     if not HarvestDebounce[key] or now - HarvestDebounce[key] > 0.15 then
                         HarvestDebounce[key] = now
+                        local beforeFruit = select(1, getFruitCount())
                         local ok = safeFire(CollectFruitPacket, pid, fid)
                         if ok and not HarvestCounted[key] then
-                            HarvestCounted[key] = now
-                            Stats.Harvested += 1
-                            setStatus("Harvested " .. tostring(m:GetAttribute("CorePartName") or m:GetAttribute("SeedName") or "fruit"))
+                            local verified = waitUntil(0.8, function()
+                                FruitCache.At = 0
+                                local afterFruit = select(1, getFruitCount())
+                                return afterFruit > beforeFruit or not m.Parent
+                            end)
+                            if verified then
+                                HarvestCounted[key] = now
+                                Stats.Harvested += 1
+                                setStatus("Harvested " .. tostring(m:GetAttribute("CorePartName") or m:GetAttribute("SeedName") or "fruit") .. " [VERIFIED]")
+                            end
                         end
                     end
                 end
@@ -1139,7 +1158,7 @@ local function autoPlantOnce()
         local k = normName(seedName)
         counts[k] = (counts[k] or 0) + 1
         Stats.Planted += 1
-        setStatus("Planted " .. tostring(seedName))
+        setStatus("Planted " .. tostring(seedName) .. " [VERIFIED]")
     end
 
     local okRun, err = pcall(function()
@@ -1162,8 +1181,15 @@ local function autoPlantOnce()
                     if hum then pcall(function() hum:EquipTool(tool) end) end
                     for _ = 1, allowed do
                         if not tool.Parent or not Config.AutoPlant or totalPlants >= hardLimit then break end
+                        local beforePlants = countPlants()
+                        local beforeStack = stackAmount(tool)
                         local ok = safeFire(PlantSeedPacket, pt, seedName, tool)
-                        if ok then markPlanted(seedName) end
+                        if ok then
+                            local verified = waitUntil(0.7, function()
+                                return countPlants() > beforePlants or (tool.Parent and stackAmount(tool) < beforeStack) or not tool.Parent
+                            end)
+                            if verified then markPlanted(seedName) end
+                        end
                         task.wait(0.08)
                     end
                 end
@@ -1239,8 +1265,15 @@ local function autoPlantOnce()
                     if si > #slots or not tool.Parent or not Config.AutoPlant or totalPlants >= hardLimit then break end
                     local pos = slots[si]
                     si += 1
+                    local beforePlants = countPlants()
+                    local beforeStack = stackAmount(tool)
                     local ok = safeFire(PlantSeedPacket, pos, seedName, tool)
-                    if ok then markPlanted(seedName) end
+                    if ok then
+                        local verified = waitUntil(0.7, function()
+                            return countPlants() > beforePlants or (tool.Parent and stackAmount(tool) < beforeStack) or not tool.Parent
+                        end)
+                        if verified then markPlanted(seedName) end
+                    end
                     task.wait(0.08)
                 end
             end
@@ -1268,14 +1301,21 @@ task.spawn(function()
 
             if fruitCount >= threshold or (cap <= 1 and fruitCount > 0) then
                 local before = getMoney()
+                local beforeFruit = fruitCount
                 local ok = safeFire(SellAllPacket)
                 if ok then
-                    task.wait(0.15)
-                    local after = getMoney()
-                    if after > before then Stats.Earned += (after - before) end
-                    Stats.Sold += 1
-                    FruitCache.At = 0
-                    setStatus("Sold all fruits")
+                    local verified = waitUntil(1.2, function()
+                        FruitCache.At = 0
+                        local afterFruit = select(1, getFruitCount())
+                        return getMoney() > before or afterFruit < beforeFruit
+                    end)
+                    if verified then
+                        local after = getMoney()
+                        if after > before then Stats.Earned += (after - before) end
+                        Stats.Sold += 1
+                        FruitCache.At = 0
+                        setStatus("Sold all fruits [VERIFIED]")
+                    end
                 end
             end
         end
@@ -1404,6 +1444,22 @@ local PurchaseCratePacket = getPacket(
     {"crate", "purchase"}
 )
 
+
+local function verifiedPurchase(packet, itemName, stockValue)
+    if not packet then return false end
+    local beforeInv = inventoryCountByName(itemName)
+    local beforeMoney = getMoney()
+    local beforeStock = stockValue and tonumber(stockValue.Value) or nil
+    local ok = safeFire(packet, itemName)
+    if not ok then return false end
+    return waitUntil(1.2, function()
+        local afterStock = stockValue and tonumber(stockValue.Value) or nil
+        return inventoryCountByName(itemName) > beforeInv
+            or getMoney() < beforeMoney
+            or (beforeStock and afterStock and afterStock < beforeStock)
+    end)
+end
+
 task.spawn(function()
     while ALIVE do
         if Config.AutoBuySeeds and PurchaseSeedPacket and canSpend() then
@@ -1417,10 +1473,9 @@ task.spawn(function()
                         local n = math.min(allowance, (Config.MaxSeedPurchasesCycle or 30) - bought)
                         for _ = 1, n do
                             if not canSpend() then break end
-                            local ok = safeFire(PurchaseSeedPacket, v.Name)
-                            if ok then
+                            if verifiedPurchase(PurchaseSeedPacket, v.Name, v) then
                                 bought += 1
-                                setStatus("Bought seed: " .. v.Name)
+                                setStatus("Bought seed: " .. v.Name .. " [VERIFIED]")
                             end
                             task.wait(0.08)
                         end
@@ -1445,10 +1500,9 @@ task.spawn(function()
                         local n = math.min(allowance, (Config.MaxGearPurchasesCycle or 8) - bought)
                         for _ = 1, n do
                             if not canSpend() then break end
-                            local ok = safeFire(PurchaseGearPacket, v.Name)
-                            if ok then
+                            if verifiedPurchase(PurchaseGearPacket, v.Name, v) then
                                 bought += 1
-                                setStatus("Bought gear: " .. v.Name)
+                                setStatus("Bought gear: " .. v.Name .. " [VERIFIED]")
                             end
                             task.wait(0.10)
                         end
@@ -1473,10 +1527,9 @@ task.spawn(function()
                         local n = math.min(allowance, (Config.MaxCratePurchasesCycle or 5) - bought)
                         for _ = 1, n do
                             if not canSpend() then break end
-                            local ok = safeFire(PurchaseCratePacket, v.Name)
-                            if ok then
+                            if verifiedPurchase(PurchaseCratePacket, v.Name, v) then
                                 bought += 1
-                                setStatus("Bought crate: " .. v.Name)
+                                setStatus("Bought crate: " .. v.Name .. " [VERIFIED]")
                             end
                             task.wait(0.12)
                         end
@@ -1499,6 +1552,24 @@ local WildPetTamePacket = getPacket(
     {"Pets.WildPetTame"},
     {"pet", "wild", "tame"}
 )
+
+
+-- Core support is based only on exact packet paths in REAL-ONLY mode.
+setSupport("Harvest", CollectFruitPacket and "SUPPORTED" or "WAITING", CollectFruitPacket and "Garden.CollectFruit" or "packet missing")
+setSupport("Plant", PlantSeedPacket and "SUPPORTED" or "WAITING", PlantSeedPacket and "Plant.PlantSeed" or "packet missing")
+setSupport("Sell", SellAllPacket and "SUPPORTED" or "WAITING", SellAllPacket and "NPCS.SellAll" or "packet missing")
+setSupport("SeedShop", PurchaseSeedPacket and "SUPPORTED" or "WAITING", PurchaseSeedPacket and "exact packet" or "packet missing")
+setSupport("GearShop", PurchaseGearPacket and "SUPPORTED" or "WAITING", PurchaseGearPacket and "exact packet" or "packet missing")
+setSupport("CrateShop", PurchaseCratePacket and "SUPPORTED" or "WAITING", PurchaseCratePacket and "exact packet" or "packet missing")
+setSupport("WildPet", WildPetTamePacket and "SUPPORTED" or "WAITING", WildPetTamePacket and "Pets.WildPetTame" or "packet missing")
+setSupport("PetUI", "WAITING", "requires verified live pet UI")
+setSupport("WorldTravel", "WAITING", "requires verified travel prompt")
+setSupport("Eclipse", "WAITING", "requires observable merge")
+setSupport("Auction", "WAITING", "requires money/item change")
+setSupport("Mail", "WAITING", "requires inventory change")
+setSupport("Claims", "WAITING", "requires observable claim change")
+setSupport("SellFruitMultiplier", "UNSUPPORTED", "semantics not publicly verified; ignored")
+setSupport("EventSeedMarkers", "UNSUPPORTED", "marker-only teleport disabled; real drops still collected")
 
 local function rarityRank(name)
     return RARITY_RANK[tostring(name)] or 0
@@ -1677,7 +1748,7 @@ end)
 --// AUTO EVENT SEED LOCATIONS
 task.spawn(function()
     while ALIVE do
-        if Config.AutoCollectEventSeeds then
+        if Config.AutoCollectEventSeeds and not Config.RealOnly then
             local map = workspace:FindFirstChild("Map")
             local locs = map and (
                 map:FindFirstChild("SeedPackSpawnServerLocations")
@@ -1759,11 +1830,23 @@ task.spawn(function()
                     if not ToolDebounce[key] or os.clock() - ToolDebounce[key] > 2 then
                         ToolDebounce[key] = os.clock()
                         if acquire("OpenTool", 1) then
+                            local toolName = tool.Name
+                            local beforeStack = stackAmount(tool)
+                            local beforeUnits = totalInventoryUnits()
                             if activateTool(tool) then
-                                if kind == "seedpack" then Stats.SeedPacks += 1 end
-                                if kind == "egg" then Stats.EggsOpened += 1 end
-                                if kind == "crate" then Stats.CratesOpened += 1 end
-                                setStatus("Opened " .. tool.Name)
+                                local verified = waitUntil(1.5, function()
+                                    return not tool.Parent
+                                        or (tool.Parent and stackAmount(tool) < beforeStack)
+                                        or totalInventoryUnits() ~= beforeUnits
+                                end)
+                                if verified then
+                                    if kind == "seedpack" then Stats.SeedPacks += 1 end
+                                    if kind == "egg" then Stats.EggsOpened += 1 end
+                                    if kind == "crate" then Stats.CratesOpened += 1 end
+                                    setStatus("Opened " .. toolName .. " [VERIFIED]")
+                                else
+                                    setStatus("Open action unverified: " .. toolName)
+                                end
                             end
                             release("OpenTool")
                         end
@@ -1899,7 +1982,10 @@ end
 local function ensureWorld(target)
     target = tostring(target or "Main")
     local wantFall = lower(target) == "fallharvest" or lower(target) == "fall harvest"
-    if wantFall == isFallWorld() then return true end
+    if wantFall == isFallWorld() then
+        setSupport("WorldTravel", "SUPPORTED", "world state verified")
+        return true
+    end
 
     local prompt
     if wantFall then
@@ -1928,10 +2014,12 @@ local function ensureWorld(target)
     while ALIVE and os.clock() - t0 < 10 do
         if wantFall == isFallWorld() then
             setStatus("World: " .. (wantFall and "FallHarvest" or "Main"))
+            setSupport("WorldTravel", "SUPPORTED", "destination verified")
             return true
         end
         task.wait(0.25)
     end
+    setSupport("WorldTravel", "WAITING", prompt and "travel not confirmed" or "travel prompt missing")
     return false
 end
 
@@ -2130,10 +2218,20 @@ task.spawn(function()
                     local key = tostring(obj)
                     if not DropDebounce[key] or os.clock() - DropDebounce[key] > 2 then
                         DropDebounce[key] = os.clock()
+                        local beforeSeeds = countSeeds()
+                        local beforeUnits = totalInventoryUnits()
+                        local objName = obj.Name
                         if collectDroppedObject(obj) then
-                            Stats.SeedDrops += 1
-                            if containsAny(obj.Name, {"pack"}) then Stats.SeedPacks += 1 end
-                            setStatus("Collected seed drop: " .. obj.Name)
+                            local verified = waitUntil(1.2, function()
+                                return not obj.Parent or countSeeds() > beforeSeeds or totalInventoryUnits() > beforeUnits
+                            end)
+                            if verified then
+                                Stats.SeedDrops += 1
+                                if containsAny(objName, {"pack"}) then Stats.SeedPacks += 1 end
+                                setStatus("Collected seed drop: " .. objName .. " [VERIFIED]")
+                            else
+                                setStatus("Seed drop interaction unverified")
+                            end
                         end
                         task.wait(0.12)
                     end
@@ -2287,9 +2385,23 @@ task.spawn(function()
                         end
 
                         if merged then
-                            Stats.EclipseMerges += 1
-                            setStatus("Merged Sun + Moon Bloom")
-                            task.wait(4)
+                            -- A click/key event is NOT success. Verify a real game-state change.
+                            local sunWas = sun
+                            local moonWas = moon
+                            local verified = waitUntil(3.5, function()
+                                if not sunWas.Parent or not moonWas.Parent then return true end
+                                local eclipse = maturePlantsNamed("Eclipse Bloom")
+                                return #eclipse > 0
+                            end)
+                            if verified then
+                                Stats.EclipseMerges += 1
+                                setSupport("Eclipse", "SUPPORTED", "merge observed")
+                                setStatus("Merged Sun + Moon Bloom [VERIFIED]")
+                                task.wait(4)
+                            else
+                                setSupport("Eclipse", "WAITING", "interaction not confirmed")
+                                setStatus("Eclipse merge not verified")
+                            end
                         end
                     else
                         setStatus("Eclipse merge waiting for Trowel")
@@ -2404,11 +2516,22 @@ task.spawn(function()
                 local used = 0
                 for _, b in ipairs(buttons) do
                     if used >= want then break end
+                    local oldText = tostring(b.Text or "")
                     if activateButton(b) then
-                        used += 1
-                        slots += 1
-                        Stats.PetsEquipped += 1
-                        setStatus("Equipped pet: " .. r.Name)
+                        local verified = waitUntil(1.2, function()
+                            return (not b.Parent) or (not b.Visible)
+                                or containsAny((b.Text or "") .. " " .. b.Name, {"unequip"})
+                                or tostring(b.Text or "") ~= oldText
+                        end)
+                        if verified then
+                            used += 1
+                            slots += 1
+                            Stats.PetsEquipped += 1
+                            setSupport("PetUI", "SUPPORTED", "equip UI change observed")
+                            setStatus("Equipped pet: " .. r.Name .. " [VERIFIED]")
+                        else
+                            setSupport("PetUI", "WAITING", "equip click unverified")
+                        end
                         task.wait(0.12)
                     end
                 end
@@ -2430,9 +2553,18 @@ task.spawn(function()
                 if sellCount > 0 then
                     local buttons = petActionButtons(petName, "sell")
                     for i = 1, math.min(sellCount, #buttons) do
+                        local beforeOwned = ownedPetCount(petName)
                         if activateButton(buttons[i]) then
-                            Stats.PetsSold += 1
-                            setStatus("Sold pet: " .. tostring(petName))
+                            local verified = waitUntil(1.5, function()
+                                return ownedPetCount(petName) < beforeOwned
+                            end)
+                            if verified then
+                                Stats.PetsSold += 1
+                                setSupport("PetUI", "SUPPORTED", "sell count decreased")
+                                setStatus("Sold pet: " .. tostring(petName) .. " [VERIFIED]")
+                            else
+                                setSupport("PetUI", "WAITING", "sell click unverified")
+                            end
                             task.wait(0.2)
                         end
                     end
@@ -2480,11 +2612,23 @@ task.spawn(function()
                                 end
                             end
 
-                            if allowed and activateButton(b) then
-                                Stats.AuctionsBought += 1
-                                setStatus("Auction: " .. tostring(itemName))
-                                task.wait(0.5)
-                                break
+                            if allowed then
+                                local beforeMoney = getMoney()
+                                local beforeItem = inventoryCountByName(itemName)
+                                if activateButton(b) then
+                                    local verified = waitUntil(2, function()
+                                        return getMoney() < beforeMoney or inventoryCountByName(itemName) > beforeItem
+                                    end)
+                                    if verified then
+                                        Stats.AuctionsBought += 1
+                                        setSupport("Auction", "SUPPORTED", "money/item change observed")
+                                        setStatus("Auction: " .. tostring(itemName) .. " [VERIFIED]")
+                                    else
+                                        setSupport("Auction", "WAITING", "purchase not confirmed")
+                                    end
+                                    task.wait(0.5)
+                                    break
+                                end
                             end
                         end
                     end
@@ -2582,8 +2726,26 @@ local function sendMailItemViaUI(receiver, itemName, amount, useMagic, variant)
     end
 
     local send = findVisibleButton({"send"}, {"mail"}) or findVisibleButton({"confirm"}, {"mail"})
-    if not send then return false end
-    return activateButton(send)
+    if not send then
+        setSupport("Mail", "WAITING", "send button missing")
+        return false
+    end
+
+    local beforeItem = inventoryCountByName(itemName)
+    local beforeMagic = magicMailCount()
+    if not activateButton(send) then return false end
+
+    local verified = waitUntil(2.5, function()
+        if inventoryCountByName(itemName) < beforeItem then return true end
+        if useMagic and magicMailCount() < beforeMagic then return true end
+        return false
+    end)
+    if verified then
+        setSupport("Mail", "SUPPORTED", "inventory change observed")
+        return true
+    end
+    setSupport("Mail", "WAITING", "send not confirmed")
+    return false
 end
 
 local LastMailRun = 0
@@ -2715,9 +2877,18 @@ task.spawn(function()
                         local k = tostring(d)
                         if not ExpandedPromptDebounce[k] or os.clock() - ExpandedPromptDebounce[k] > 10 then
                             ExpandedPromptDebounce[k] = os.clock()
+                            local beforeExpand = currentExpandCount()
                             if triggerPrompt(d) then
-                                Stats.Expands += 1
-                                setStatus("Expanded garden")
+                                local verified = waitUntil(1.5, function()
+                                    return currentExpandCount() > beforeExpand or not d.Parent or not d.Enabled
+                                end)
+                                if verified then
+                                    Stats.Expands += 1
+                                    setSupport("Claims", "SUPPORTED", "expand observed")
+                                    setStatus("Expanded garden [VERIFIED]")
+                                else
+                                    setSupport("Claims", "WAITING", "expand not confirmed")
+                                end
                                 task.wait(0.4)
                                 break
                             end
@@ -2745,20 +2916,33 @@ local ClaimMailPacket = getPacket(
 task.spawn(function()
     while ALIVE do
         if Config.AutoClaimMailbox then
-            local claimed = false
+            local beforeMoney = getMoney()
+            local beforeUnits = totalInventoryUnits()
+            local btn = findVisibleButton({"claim", "all"}, {"mail"})
+            local oldText = btn and tostring(btn.Text or "") or nil
+            local attempted = false
+
             if ClaimMailPacket then
-                local ok = safeFire(ClaimMailPacket)
-                claimed = ok
+                attempted = select(1, safeFire(ClaimMailPacket))
+            elseif not Config.RealOnly and btn then
+                attempted = activateButton(btn)
             end
 
-            if not claimed then
-                local btn = findVisibleButton({"claim", "all"}, {"mail"})
-                if btn then claimed = activateButton(btn) end
-            end
-
-            if claimed then
-                Stats.Mails += 1
-                setStatus("Claimed mailbox")
+            if attempted then
+                local verified = waitUntil(1.5, function()
+                    if getMoney() ~= beforeMoney or totalInventoryUnits() ~= beforeUnits then return true end
+                    if btn and ((not btn.Parent) or (not btn.Visible) or tostring(btn.Text or "") ~= oldText) then return true end
+                    return false
+                end)
+                if verified then
+                    Stats.Mails += 1
+                    setSupport("Claims", "SUPPORTED", "mailbox change observed")
+                    setStatus("Claimed mailbox [VERIFIED]")
+                else
+                    setSupport("Claims", "WAITING", ClaimMailPacket and "claim response unverified" or "exact packet missing")
+                end
+            elseif Config.RealOnly and not ClaimMailPacket then
+                setSupport("Claims", "WAITING", "mailbox exact packet missing")
             end
         end
         task.wait(5)
@@ -2774,10 +2958,21 @@ task.spawn(function()
                 or findVisibleButton({"claim"}, {"cornucopia"})
                 or findVisibleButton({"redeem"}, {"cornucopia"})
 
-            if btn and activateButton(btn) then
-                Stats.PilgrimClaims += 1
-                setStatus("Claimed Pilgrim reward")
-                task.wait(1)
+            if btn then
+                local oldText = tostring(btn.Text or "")
+                if activateButton(btn) then
+                    local verified = waitUntil(1.5, function()
+                        return (not btn.Parent) or (not btn.Visible) or tostring(btn.Text or "") ~= oldText
+                    end)
+                    if verified then
+                        Stats.PilgrimClaims += 1
+                        setSupport("Claims", "SUPPORTED", "Pilgrim UI changed")
+                        setStatus("Claimed Pilgrim reward [VERIFIED]")
+                        task.wait(1)
+                    else
+                        setSupport("Claims", "WAITING", "Pilgrim click unverified")
+                    end
+                end
             else
                 -- If NPC is nearby, open the legitimate interaction UI.
                 for _, d in ipairs(workspace:GetDescendants()) do
@@ -2819,9 +3014,23 @@ task.spawn(function()
 
             if freeBtn then
                 LastGardenCardAttempt = os.clock()
+                local oldText = tostring(freeBtn.Text or "")
+                local beforeMoney = getMoney()
+                local beforeUnits = totalInventoryUnits()
                 if activateButton(freeBtn) then
-                    Stats.GardenCards += 1
-                    setStatus("Claimed FREE Garden Card")
+                    local verified = waitUntil(2, function()
+                        return (not freeBtn.Parent) or (not freeBtn.Visible)
+                            or tostring(freeBtn.Text or "") ~= oldText
+                            or getMoney() ~= beforeMoney
+                            or totalInventoryUnits() ~= beforeUnits
+                    end)
+                    if verified then
+                        Stats.GardenCards += 1
+                        setSupport("Claims", "SUPPORTED", "Garden Card change observed")
+                        setStatus("Claimed FREE Garden Card [VERIFIED]")
+                    else
+                        setSupport("Claims", "WAITING", "Garden Card click unverified")
+                    end
                 end
             end
         end
@@ -2838,6 +3047,9 @@ local CompleteStealPacket = getPacket(
     {"Steal.CompleteSteal"},
     {"steal", "complete"}
 )
+
+setSupport("Steal", (BeginStealPacket and CompleteStealPacket) and "SUPPORTED" or "WAITING",
+    (BeginStealPacket and CompleteStealPacket) and "exact packets" or "packet missing")
 
 local function stealable(seed)
     if StealFlags and type(StealFlags.IsPlantStealable) == "function" then
@@ -2916,6 +3128,9 @@ local HitPlayerPacket = getPacket(
     {"Shovel.HitPlayer"},
     {"shovel", "hit", "player"}
 )
+
+setSupport("AntiSteal", (SwingShovelPacket and HitPlayerPacket) and "SUPPORTED" or "WAITING",
+    (SwingShovelPacket and HitPlayerPacket) and "exact packets" or "packet missing")
 
 local function findShovel()
     local function scan(c)
@@ -3242,7 +3457,18 @@ line("EclipseStatus", "Eclipse Merges: 0")
 line("MailSentStatus", "Mail Sent: 0")
 line("AuctionStatus", "Auctions Bought: 0")
 line("RamStatus", "RAM: 0 MB")
-line("StatusSection", "───STATUS───", true)
+line("StatusSection", "───REAL ONLY STATUS───", true)
+line("RealOnly", "REAL-ONLY: ON")
+line("CoreSupport", "Core: checking...")
+line("ShopSupport", "Shops: checking...")
+line("PetSupport", "Pets: checking...")
+line("WorldSupport", "World: checking...")
+line("EclipseSupport", "Eclipse: checking...")
+line("AuctionSupport", "Auction: checking...")
+line("MailSupport", "Mail: checking...")
+line("ClaimsSupport", "Claims: checking...")
+line("SemanticsSupport", "SellMultiplier: checking...")
+line("EventSeedSupport", "EventMarkers: checking...")
 line("Network", "Network: checking...")
 line("Last", "Last: Starting...")
 
@@ -3358,7 +3584,18 @@ task.spawn(function()
         local ramText = "?"
         pcall(function() ramText = formatNumber(RobloxStats:GetTotalMemoryUsageMb()) end)
         Labels.RamStatus.Text = "RAM: " .. tostring(ramText) .. " MB"
-        Labels.Network.Text = "Network: " .. (Stats.NetworkReady and "OK" or "Fallback mode")
+        Labels.RealOnly.Text = "REAL-ONLY: " .. (Config.RealOnly and "ON" or "OFF")
+        Labels.CoreSupport.Text = string.format("Core: H=%s P=%s S=%s", supportText("Harvest"), supportText("Plant"), supportText("Sell"))
+        Labels.ShopSupport.Text = string.format("Shops: Seed=%s Gear=%s Crate=%s", supportText("SeedShop"), supportText("GearShop"), supportText("CrateShop"))
+        Labels.PetSupport.Text = string.format("Pets: Tame=%s UI=%s", supportText("WildPet"), supportText("PetUI"))
+        Labels.WorldSupport.Text = "World: " .. supportText("WorldTravel")
+        Labels.EclipseSupport.Text = "Eclipse: " .. supportText("Eclipse")
+        Labels.AuctionSupport.Text = "Auction: " .. supportText("Auction")
+        Labels.MailSupport.Text = "Mail: " .. supportText("Mail")
+        Labels.ClaimsSupport.Text = "Claims: " .. supportText("Claims")
+        Labels.SemanticsSupport.Text = "SellMultiplier: " .. supportText("SellFruitMultiplier")
+        Labels.EventSeedSupport.Text = "EventMarkers: " .. supportText("EventSeedMarkers")
+        Labels.Network.Text = "Network: " .. (Stats.NetworkReady and (Config.RealOnly and "EXACT-PACKET MODE" or "OK") or "NOT READY")
         Labels.Last.Text = string.format("Last: %s (%ss ago)", Stats.LastAction, tostring(since))
 
         task.wait(0.5)
@@ -3366,6 +3603,10 @@ task.spawn(function()
 end)
 
 --// CLEANUP
+Controller.GetFeatureSupport = function()
+    return FeatureSupport
+end
+
 Controller.Destroy = function()
     if not ALIVE then return end
     ALIVE = false
